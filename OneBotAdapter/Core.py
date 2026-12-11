@@ -17,12 +17,12 @@ import base64 as _base64
 import itertools
 import json
 import os
+import tempfile
 import time
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
-import filetype
 from ErisPulse.Core import client, router
 from ErisPulse.Core.Bases import BaseConfig, BotAccountConfig
 from ErisPulse.Core.Bases.adapter import BaseAdapter, RequestDSL
@@ -35,10 +35,13 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.4"
+__version__ = "4.6.5"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
+
+# 文件上传 URL 来源下载超时（秒）；用于 Api.upload_file 与 Send.File 的 URL 下载
+FILE_URL_DOWNLOAD_TIMEOUT = 300
 
 
 def _forward_node_text(node: Dict) -> str:
@@ -305,83 +308,71 @@ class OneBotAdapter(BaseAdapter):
             """
             上传文件（OB11 扩展：需指定 group_id 或 user_id）
 
+            file 参数形态按实现能力选择：本地路径直传（失败回退 base64://）；
+            bytes/URL 先 base64://，后端拒绝时写临时文件以本地路径重试。
+            sha256 不消费（OB11 上传端点无校验参数）。
+
             :param type: 来源类型（url/path/data）
             :param name: 文件名
+            :param url: 文件 URL（type=url 时必须提供）
+            :param path: 本地路径（type=path 时必须提供）
+            :param data: 文件字节（type=data 时必须提供）
+            :param headers: URL 下载附加请求头
+            :param sha256: 校验和（不消费）
             :param group_id: 群 ID（上传群文件）
             :param user_id: 用户 ID（上传私聊文件）
+            :return: 标准响应；参数错误 10003，后端失败透传
             """
             if not group_id and not user_id:
                 return self._adapter.make_error(
                     retcode=10003,
                     message="OneBot11 上传文件需指定 group_id 或 user_id",
                 )
-
-            # 1. 读取文件 bytes
-            try:
-                if type == "data":
-                    if data is None:
-                        return self._adapter.make_error(
-                            retcode=10003, message="type=data 时必须提供 data"
-                        )
-                    file_bytes = data
-                elif type == "path":
-                    if not path:
-                        return self._adapter.make_error(
-                            retcode=10003, message="type=path 时必须提供 path"
-                        )
-                    with open(path, "rb") as f:
-                        file_bytes = f.read()
-                elif type == "url":
-                    if not url:
-                        return self._adapter.make_error(
-                            retcode=10003, message="type=url 时必须提供 url"
-                        )
-                    from urllib.parse import urlparse, unquote
-
-                    resp = await client.get(url, headers=headers or {}, timeout=300)
-                    file_bytes = await resp.read()
-                else:
-                    return self._adapter.make_error(
-                        retcode=10003, message=f"不支持的 type: {type}"
-                    )
-            except Exception as e:
-                return self._adapter.make_error(
-                    retcode=10003, message=f"读取文件失败: {e}"
-                )
-
-            # 2. 用 filetype 检测类型
-            try:
-                sample = file_bytes[:1024] if file_bytes else b""
-                info = filetype.guess(sample) if sample else None
-                mime = info.mime if info else ""
-            except Exception:
-                mime = ""
-
-            self._adapter.logger.debug(
-                f"upload_file: name={name}, mime={mime}, size={len(file_bytes)}"
-            )
-
-            # 3. base64 编码
-            file_b64 = _base64.b64encode(file_bytes).decode("ascii")
-            file_param = f"base64://{file_b64}"
-
-            # 4. 路由到目标端点
             if group_id:
-                return await self._adapter.call_api(
-                    "upload_group_file",
-                    _account_id=self._account_id,
-                    group_id=int(group_id),
-                    file=file_param,
-                    name=name,
-                )
+                endpoint = "upload_group_file"
+                target_params = {"group_id": int(group_id)}
             else:
-                return await self._adapter.call_api(
-                    "upload_private_file",
-                    _account_id=self._account_id,
-                    user_id=int(user_id),
-                    file=file_param,
-                    name=name,
+                endpoint = "upload_private_file"
+                target_params = {"user_id": int(user_id)}
+
+            if type == "path":
+                if not path:
+                    return self._adapter.make_error(
+                        retcode=10003, message="type=path 时必须提供 path"
+                    )
+                if not os.path.exists(path):
+                    return self._adapter.make_error(
+                        retcode=10003, message=f"读取文件失败: 文件不存在 {path}"
+                    )
+                return await self._adapter._call_file_upload(
+                    endpoint, self._account_id, name, target_params, file_path=path
                 )
+
+            if type == "data":
+                if data is None:
+                    return self._adapter.make_error(
+                        retcode=10003, message="type=data 时必须提供 data"
+                    )
+                file_bytes = data
+            elif type == "url":
+                if not url:
+                    return self._adapter.make_error(
+                        retcode=10003, message="type=url 时必须提供 url"
+                    )
+                try:
+                    file_bytes = await self._adapter._fetch_file_bytes(url, headers)
+                except Exception as e:
+                    return self._adapter.make_error(
+                        retcode=10003, message=f"读取文件失败: {e}"
+                    )
+            else:
+                return self._adapter.make_error(
+                    retcode=10003, message=f"不支持的 type: {type}"
+                )
+
+            return await self._adapter._call_file_upload(
+                endpoint, self._account_id, name, target_params, file_bytes=file_bytes
+            )
 
     class Send(BaseAdapter.Send):
         """
@@ -510,15 +501,85 @@ class OneBotAdapter(BaseAdapter):
             """发送 QQ 表情"""
             return self.Raw_ob12([{"type": "face", "data": {"id": str(id)}}])
 
+        @staticmethod
+        def _decode_data_uri(value: str) -> Optional[bytes]:
+            """data URI 解码为 bytes（base64 或百分号编码载荷）；格式不符返回 None"""
+            header, sep, payload = value.partition(",")
+            if not sep:
+                return None
+            if header.endswith(";base64"):
+                try:
+                    return _base64.b64decode(payload)
+                except Exception:
+                    return None
+            from urllib.parse import unquote_to_bytes
+
+            return unquote_to_bytes(payload)
+
         def File(self, file: Union[str, bytes], filename: Optional[str] = None):
-            """发送文件"""
+            """发送文件到当前会话（经 upload_group_file / upload_private_file）
+
+            本地路径直传路径；bytes/base64:///data: 与 URL 按实现能力回退
+            （base64:// → 临时文件路径）。
+
+            :param file: 文件来源（本地路径、file://、http(s) URL、base64://、data URI 或 bytes）。
+            :param filename: 文件名（缺省从来源推导）。
+            :return: [asyncio.Task] 标准响应。
+            """
             if not filename:
                 filename = self._derive_filename(file, "file.dat")
-            converted = self._file_to_base64(file)
-            if converted is None:
+            account_id = self.send_context.get("account_id")
+            if self._target_type == "user":
+                endpoint = "upload_private_file"
+                target_params = {"user_id": int(self._target_id)}
+            else:
+                endpoint = "upload_group_file"
+                target_params = {"group_id": int(self._target_id)}
+
+            if isinstance(file, bytes):
+                return asyncio.create_task(
+                    self._adapter._call_file_upload(
+                        endpoint, account_id, filename, target_params, file_bytes=file
+                    )
+                )
+            if not isinstance(file, str):
                 return asyncio.create_task(self._file_read_failed(file))
-            return self.Raw_ob12(
-                [{"type": "file", "data": {"file": converted, "file_name": filename}}]
+            if file.startswith(("http://", "https://")):
+                async def _from_url():
+                    try:
+                        data = await self._adapter._fetch_file_bytes(file)
+                    except Exception as e:
+                        return self._adapter.make_error(
+                            retcode=10003, message=f"读取文件失败: {e}"
+                        )
+                    return await self._adapter._call_file_upload(
+                        endpoint, account_id, filename, target_params, file_bytes=data
+                    )
+                return asyncio.create_task(_from_url())
+            if file.startswith("base64://"):
+                try:
+                    data = _base64.b64decode(file[9:])
+                except Exception:
+                    return asyncio.create_task(self._file_read_failed(file))
+                return asyncio.create_task(
+                    self._adapter._call_file_upload(
+                        endpoint, account_id, filename, target_params, file_bytes=data
+                    )
+                )
+            if file.startswith("data:"):
+                data = self._decode_data_uri(file)
+                if data is None:
+                    return asyncio.create_task(self._file_read_failed(file))
+                return asyncio.create_task(
+                    self._adapter._call_file_upload(
+                        endpoint, account_id, filename, target_params, file_bytes=data
+                    )
+                )
+            path = file[7:] if file.startswith("file://") else file
+            return asyncio.create_task(
+                self._adapter._call_file_upload(
+                    endpoint, account_id, filename, target_params, file_path=path
+                )
             )
 
         def Raw_ob12(self, message, **kwargs):
@@ -996,6 +1057,8 @@ class OneBotAdapter(BaseAdapter):
         # WS 请求 echo 关联用自增序列：hash() 在并发同参数调用时会碰撞串台
         self._echo_seq = itertools.count(1)
         self._request_ctx: Dict[str, Dict[str, Any]] = {}
+        # 拒绝 base64:// 文件上传的账户名集合（upload_group_file/upload_private_file 能力记忆）
+        self._file_b64_rejected: set = set()
         self._ctx_store_key = None   # start 时按配置键生成（统一存储单键快照）
         self._running = False
         self.default_timeout = 30
@@ -1009,6 +1072,92 @@ class OneBotAdapter(BaseAdapter):
 
         self._check_framework_version()
         self._get_logger().info(f"OneBotAdapter v{__version__} 已加载")
+
+    async def _fetch_file_bytes(self, url: str, headers: Optional[dict] = None) -> bytes:
+        """下载 URL 文件内容
+
+        :param url: 文件 URL。
+        :param headers: 附加请求头。
+        :return: [bytes] 文件字节。
+        :raises Exception: 网络请求失败时透传底层异常。
+        """
+        resp = await client.get(url, headers=headers or {}, timeout=FILE_URL_DOWNLOAD_TIMEOUT)
+        return await resp.read()
+
+    async def _call_file_upload(
+        self,
+        endpoint: str,
+        account_id: Optional[str],
+        name: str,
+        target_params: Dict,
+        *,
+        file_path: Optional[str] = None,
+        file_bytes: Optional[bytes] = None,
+    ) -> dict:
+        """调用 OB11 文件上传端点，file 参数按实现能力选择形态
+
+        OB11 实现对 upload_group_file/upload_private_file 的 file 参数支持不同：
+        go-cqhttp 仅接受本地路径，NapCat 支持 base64://。本地路径直传，
+        失败回退 base64://；字节内容先 base64://，后端拒绝时写临时文件以
+        本地路径重试，并记忆该账户拒绝 base64（后续直走临时文件）。
+        两次尝试均失败时透传最后一次后端响应。
+
+        :param endpoint: upload_group_file / upload_private_file。
+        :param account_id: 账户名。
+        :param name: 文件名。
+        :param target_params: 目标参数（group_id 或 user_id）。
+        :param file_path: 本地文件路径（与 file_bytes 二选一，路径优先）。
+        :param file_bytes: 文件字节。
+        :return: [dict] 标准响应。
+        """
+        rejected = getattr(self, "_file_b64_rejected", None)
+        if rejected is None:
+            rejected = self._file_b64_rejected = set()
+        account_key = account_id or ""
+
+        async def _attempt(file_param: str) -> dict:
+            try:
+                return await self.call_api(
+                    endpoint, _account_id=account_id, file=file_param, name=name, **target_params
+                )
+            except Exception as e:
+                return self.make_error(retcode=33001, message=f"文件上传调用失败: {e}")
+
+        if file_path:
+            result = await _attempt(os.path.abspath(file_path))
+            if not (isinstance(result, dict) and result.get("status") == "failed"):
+                return result
+            if file_bytes is None:
+                try:
+                    with open(file_path, "rb") as f:
+                        file_bytes = f.read()
+                except Exception:
+                    return result
+            return await _attempt("base64://" + _base64.b64encode(file_bytes).decode("ascii"))
+
+        if file_bytes is None:
+            return self.make_error(retcode=10003, message="文件上传缺少文件内容")
+
+        if account_key not in rejected:
+            result = await _attempt("base64://" + _base64.b64encode(file_bytes).decode("ascii"))
+            if not (isinstance(result, dict) and result.get("status") == "failed"):
+                return result
+
+        fd, temp_path = tempfile.mkstemp(
+            prefix="erispulse_upload_", suffix=os.path.splitext(name or "")[1]
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(file_bytes)
+            retry = await _attempt(temp_path)
+            if isinstance(retry, dict) and retry.get("status") != "failed":
+                rejected.add(account_key)
+            return retry
+        finally:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
     def remember_request(
         self,

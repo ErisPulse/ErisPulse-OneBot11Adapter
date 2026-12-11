@@ -31,6 +31,12 @@
     - 具体功能点2
 ```
 
+## [4.6.5] - 2026/12/11
+
+### 修复
+
+- 文件上传不再固定 `base64://`：OB11 实现对该形态支持不一（go-cqhttp 的 `upload_group_file`/`upload_private_file` 仅接受本地路径，NapCat 支持 base64）。`Api.upload_file` 与 `Send.File` 发送前按来源选择形态——本地路径直传（失败回退 base64），bytes/URL 先 base64、后端拒绝时写临时文件以本地路径重试并记忆账户能力（临时文件用后即删）；两次均失败透传最后一次后端响应。`Send.File` 改经 `upload_group_file`/`upload_private_file` 发送（原 `send_msg` file 段仅部分实现支持）。
+
 ## [4.6.4] - 2026/12/11
 
 ### 变更
