@@ -37,13 +37,25 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.7"
+__version__ = "4.6.8"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
 
 # 文件上传 URL 来源下载超时（秒）；用于 Api.upload_file 与 Send.File 的 URL 下载
 FILE_URL_DOWNLOAD_TIMEOUT = 300
+
+# get_supported_actions 返回的动作名：适配器侧有本地实现/映射的标准动作。
+# OB11 同名动作（get_friend_list / 群组 5 个 / get_status）原样透传服务端，
+# 支持性取决于服务端实现，不列入；send_message 经 Send DSL 发送。
+SUPPORTED_ACTIONS = (
+    "delete_message",
+    "get_self_info",
+    "get_supported_actions",
+    "get_user_info",
+    "leave_group",
+    "upload_file",
+)
 
 
 def _forward_node_text(node: Dict) -> str:
@@ -392,6 +404,19 @@ class OneBotAdapter(BaseAdapter):
             return await self._adapter._call_file_upload(
                 endpoint, self._account_id, name, target_params, file_bytes=file_bytes
             )
+
+        async def get_supported_actions(self) -> dict:
+            """获取支持的动作列表（本地可保证集合）
+
+            返回适配器侧有本地实现/映射的标准动作名。OB11 同名动作
+            （get_friend_list / get_group_info / get_group_list /
+            get_group_member_info / get_group_member_list / set_group_name /
+            get_status）原样透传服务端，支持性取决于服务端实现，不列入；
+            OB12 特有动作名在 OB11 协议无对应；send_message 经 Send DSL。
+
+            :return: 标准响应，data 为排序的动作名字符串数组
+            """
+            return self._adapter.make_response(data=list(SUPPORTED_ACTIONS))
 
     class Send(BaseAdapter.Send):
         """
@@ -1276,6 +1301,9 @@ class OneBotAdapter(BaseAdapter):
         :param params: API 参数
         :return: 标准响应结果
         """
+        # get_supported_actions 本地应答（不依赖账户连接）；其余动作透传服务端
+        if endpoint == "get_supported_actions":
+            return self.make_response(data=list(SUPPORTED_ACTIONS))
                 # 标准字段 account_id 与旧名 _account_id 双兼容（ApiDSL.Using 传标准名）
         account_id = params.pop("account_id", None) or _account_id
         account_name, account = self._resolve_account(account_id)
