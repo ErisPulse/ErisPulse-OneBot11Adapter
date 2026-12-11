@@ -17,6 +17,7 @@ import base64 as _base64
 import itertools
 import json
 import os
+import random
 import tempfile
 import time
 import warnings
@@ -35,7 +36,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.5"
+__version__ = "4.6.6"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -185,6 +186,22 @@ class OneBotAdapter(BaseAdapter):
     # 请求上下文留存：request_id → {request_type, sub_type, group_id, account, ts}
     _REQ_CTX_TTL = 3600
     _REQ_CTX_MAX = 512
+
+    # ---- 客户端 WS 重连行为参数（connect / _listen / _close_ws 使用）----
+    # 退避序列 base*2^(n-1)（含 ±JITTER 比例抖动），封顶 MAX_DELAY；
+    # 连续失败达 MAX_FAILURES 后每次等待 COOLDOWN 秒再试探，不永久停止
+    WS_RECONNECT_BASE_DELAY = 1.0
+    WS_RECONNECT_MAX_DELAY = 60.0
+    WS_RECONNECT_JITTER = 0.2
+    WS_RECONNECT_MAX_FAILURES = 8
+    WS_RECONNECT_COOLDOWN = 300.0
+    # 连接存活 ≥ WS_STABLE_SECS 秒视为稳定，断开后退避计数清零
+    WS_STABLE_SECS = 60.0
+    # WS 心跳 ping 间隔；接收空闲超过 WS_RECEIVE_TIMEOUT 秒判定半开并触发重连
+    WS_HEARTBEAT_SECS = 30.0
+    WS_RECEIVE_TIMEOUT = 90.0
+    # 重连前关闭旧连接的等待上限
+    WS_CLOSE_TIMEOUT = 5.0
 
     class EventMixin:
         """
@@ -1331,8 +1348,55 @@ class OneBotAdapter(BaseAdapter):
 
             asyncio.create_task(cleanup())
 
+    def _ws_reconnect_delay(self, failures: int) -> float:
+        """
+        计算第 failures 次连续失败后的重连等待秒数
+
+        退避序列为 WS_RECONNECT_BASE_DELAY * 2^(failures-1)，封顶
+        WS_RECONNECT_MAX_DELAY，叠加 ±WS_RECONNECT_JITTER 比例抖动；
+        failures >= WS_RECONNECT_MAX_FAILURES 时固定返回
+        WS_RECONNECT_COOLDOWN（冷却后继续试探，不永久停止）。
+
+        :param failures: int 连续失败次数（>= 1）
+        :return: float 等待秒数
+        """
+        if failures >= self.WS_RECONNECT_MAX_FAILURES:
+            return self.WS_RECONNECT_COOLDOWN
+        base = min(
+            self.WS_RECONNECT_BASE_DELAY * (2 ** (failures - 1)),
+            self.WS_RECONNECT_MAX_DELAY,
+        )
+        return base * (1.0 + random.uniform(-self.WS_RECONNECT_JITTER, self.WS_RECONNECT_JITTER))
+
+    async def _close_ws(self, account_name: str, ws: Any) -> None:
+        """
+        显式关闭旧 WS 连接并清理登记（幂等，关闭异常不影响重连）
+
+        :param account_name: str 账户名
+        :param ws: Any 待关闭的连接对象（可为 None）
+        :return: [None] 无返回值
+        """
+        if ws is not None and self.connections.get(account_name) is ws:
+            self.connections.pop(account_name, None)
+        if ws is None:
+            return
+        try:
+            await asyncio.wait_for(ws.close(), timeout=self.WS_CLOSE_TIMEOUT)
+        except Exception:
+            pass
+
     async def connect(self, account_name: str):
-        """以 Client 模式连接 OneBot 服务"""
+        """
+        以 Client 模式连接 OneBot 服务（断线自动重连）
+
+        重连等待为指数退避+抖动+上限，连续失败达上限后进入冷却再试探；
+        每轮重连前显式关闭旧连接；连接存活超过 WS_STABLE_SECS 视为稳定，
+        断开后退避计数清零。_running 为 False 时退出循环。
+
+        :param account_name: str 账户名
+        :return: [None] 无返回值
+        :raises ValueError: 账户不存在
+        """
         if account_name not in self.accounts:
             raise ValueError(f"账户 {account_name} 不存在")
 
@@ -1346,12 +1410,16 @@ class OneBotAdapter(BaseAdapter):
 
         url = account.url
 
+        failures = 0
         while self._running:
+            ws = None
+            connected_at = None
             try:
                 self.logger.debug(
                     f"账户 {account_name} 正在连接: url={url}, token={'***' if headers.get('Authorization') else '(none)'}"
                 )
-                ws = await client.ws_connect(url, headers=headers)
+                ws = await client.ws_connect(url, headers=headers, heartbeat=self.WS_HEARTBEAT_SECS)
+                connected_at = time.monotonic()
                 self.logger.debug(
                     f"账户 {account_name} WS对象: closed={ws.closed}, type={type(ws).__name__}"
                 )
@@ -1363,23 +1431,36 @@ class OneBotAdapter(BaseAdapter):
                 if not self._get_bot_id(account_name):
                     self._pending_connect_meta.add(account_name)
                 await self._listen(account_name)
-                if not self._running:
-                    return
-                self.logger.info(
-                    f"账户 {account_name} (bot_id: {self._bot_id_display(account_name)}) "
-                    f"{self.default_retry_interval}秒后重连..."
-                )
-                await asyncio.sleep(self.default_retry_interval)
             except Exception as e:
                 if not self._running:
                     return
                 self.logger.error(
                     f"账户 {account_name} (bot_id: {self._bot_id_display(account_name)}) 连接失败: {str(e)}"
                 )
-                await asyncio.sleep(self.default_retry_interval)
+            finally:
+                await self._close_ws(account_name, ws)
+            if not self._running:
+                return
+            if connected_at is not None and time.monotonic() - connected_at >= self.WS_STABLE_SECS:
+                failures = 0
+            failures += 1
+            delay = self._ws_reconnect_delay(failures)
+            self.logger.info(
+                f"账户 {account_name} (bot_id: {self._bot_id_display(account_name)}) "
+                f"{delay:.1f}秒后重连（连续失败 {failures} 次）..."
+            )
+            await asyncio.sleep(delay)
 
     async def _listen(self, account_name: str):
-        """监听 WebSocket 连接的消息流"""
+        """
+        监听 WebSocket 连接的消息流
+
+        接收空闲超过 WS_RECEIVE_TIMEOUT 秒判定半开连接并退出（由 connect 重连）；
+        CLOSE/ERROR 帧或异常同样退出，退出时发出 disconnect 元事件。
+
+        :param account_name: str 账户名
+        :return: [None] 无返回值
+        """
         connection = self.connections.get(account_name)
         if not connection:
             return
@@ -1388,7 +1469,14 @@ class OneBotAdapter(BaseAdapter):
 
         try:
             while True:
-                msg = await connection.receive()
+                try:
+                    msg = await asyncio.wait_for(connection.receive(), timeout=self.WS_RECEIVE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    self.logger.warning(
+                        f"账户 {account_name} (bot_id: {self._bot_id_display(account_name)}) "
+                        f"接收空闲超过 {self.WS_RECEIVE_TIMEOUT:.0f} 秒，判定半开连接，触发重连"
+                    )
+                    break
                 if msg.type == WSMessage.TEXT:
                     self.logger.debug(
                         f"账户 {account_name} 收到WS文本: {str(msg.data)[:300]}"
