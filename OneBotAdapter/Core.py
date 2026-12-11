@@ -1696,7 +1696,6 @@ class OneBotAdapter(BaseAdapter):
             await self.register_websocket()
 
         for account_name in client_accounts:
-            account = self.accounts[account_name]
             self.logger.info(
                 f"启动Client模式账户: {account_name} (bot_id: {self._bot_id_display(account_name)})"
             )
