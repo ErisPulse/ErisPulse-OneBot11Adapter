@@ -16,6 +16,7 @@ import asyncio
 import base64 as _base64
 import itertools
 import json
+import logging
 import os
 import random
 import tempfile
@@ -36,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.6"
+__version__ = "4.6.7"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -160,8 +161,9 @@ def _deprecation_warning(old_method: str, new_method: str):
         from ErisPulse.Core import logger
 
         logger.debug(msg)
-    except Exception:
-        pass
+    except Exception as e:
+        # best-effort：框架 logger 不可用时废弃提示已经 warnings.warn 发出，此处仅补留痕
+        logging.getLogger("ErisPulse.OneBotAdapter").debug(f"废弃提示写入框架日志失败: {e}")
 
 
 class OneBotAdapter(BaseAdapter):
@@ -649,8 +651,14 @@ class OneBotAdapter(BaseAdapter):
                 )
                 if not (isinstance(result, dict) and str(result.get("status") or "") == "failed"):
                     return result
-            except Exception:
-                pass
+                self._adapter.logger.debug(
+                    f"账户 {self.send_context.get('account_id')} 合并转发端点返回失败，回退 send_msg 直发"
+                )
+            except Exception as e:
+                # 合并转发端点不可用（部分实现不支持）软降级为 send_msg 直发 node 段
+                self._adapter.logger.debug(
+                    f"账户 {self.send_context.get('account_id')} 合并转发发送异常，回退 send_msg: {e}"
+                )
             return await self._adapter.call_api(
                 endpoint="send_msg",
                 _account_id=self.send_context.get("account_id"),
@@ -1148,7 +1156,9 @@ class OneBotAdapter(BaseAdapter):
                 try:
                     with open(file_path, "rb") as f:
                         file_bytes = f.read()
-                except Exception:
+                except Exception as e:
+                    # 本地文件不可读时无法回退 base64，透传上一次失败响应
+                    self.logger.debug(f"账户 {account_key} 读取上传文件失败，透传失败响应 ({file_path}): {e}")
                     return result
             return await _attempt("base64://" + _base64.b64encode(file_bytes).decode("ascii"))
 
@@ -1173,8 +1183,9 @@ class OneBotAdapter(BaseAdapter):
         finally:
             try:
                 os.unlink(temp_path)
-            except OSError:
-                pass
+            except OSError as e:
+                # best-effort：临时文件可能已被占用/删除，清理失败不阻断响应返回
+                self.logger.debug(f"账户 {account_key} 清理上传临时文件失败 ({temp_path}): {e}")
 
     def remember_request(
         self,
@@ -1218,7 +1229,9 @@ class OneBotAdapter(BaseAdapter):
             from importlib.metadata import version as _pkg_version
 
             raw = _pkg_version("ErisPulse")
-        except Exception:
+        except Exception as e:
+            # 框架未以分发包安装时取不到版本，跳过版本提示
+            self._get_logger().debug(f"读取框架版本失败，跳过版本提示: {e}")
             return
         try:
             if self._parse_version(raw) < MIN_FRAMEWORK_VERSION:
@@ -1228,8 +1241,9 @@ class OneBotAdapter(BaseAdapter):
                     "（BaseConverter / Api DSL / spawn_background 等特性），"
                     "部分功能可能不可用，建议升级框架"
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            # 版本比较失败不阻断加载，仅放弃过低版本提示
+            self._get_logger().debug(f"框架版本比较失败，跳过版本提示: {e}")
 
     def _get_config_key(self) -> str:
         return "OneBotAdapter"
@@ -1382,8 +1396,9 @@ class OneBotAdapter(BaseAdapter):
             return
         try:
             await asyncio.wait_for(ws.close(), timeout=self.WS_CLOSE_TIMEOUT)
-        except Exception:
-            pass
+        except Exception as e:
+            # best-effort：连接可能已被对端断开，close 失败/超时不阻断重连
+            self.logger.debug(f"账户 {account_name} 关闭旧 WS 连接失败: {e}")
 
     async def connect(self, account_name: str):
         """
@@ -1478,8 +1493,9 @@ class OneBotAdapter(BaseAdapter):
                     )
                     break
                 if msg.type == WSMessage.TEXT:
+                    # 文本帧可能含 token/敏感内容，只留长度不打印内容
                     self.logger.debug(
-                        f"账户 {account_name} 收到WS文本: {str(msg.data)[:300]}"
+                        f"账户 {account_name} 收到WS文本 (len={len(str(msg.data))})"
                     )
                     asyncio.create_task(self._handle_message(msg.data, account_name))
                 elif msg.type == WSMessage.BINARY:
@@ -1508,8 +1524,9 @@ class OneBotAdapter(BaseAdapter):
                 await self.emit_meta(
                     "disconnect", self._get_bot_id(account_name) if account else ""
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                # best-effort：disconnect 元事件发射失败不阻断连接清理
+                self.logger.debug(f"账户 {account_name} 断开时发射 disconnect 元事件失败: {e}")
             self.connections.pop(account_name, None)
 
     async def _handle_message(self, raw_msg: str, account_name: str):
@@ -1548,10 +1565,11 @@ class OneBotAdapter(BaseAdapter):
                     )
                 await adapter_mgr.emit(onebot_event)
 
-        except json.JSONDecodeError:
-            self.logger.error(f"JSON解析失败: {raw_msg}")
+        except json.JSONDecodeError as e:
+            # 原始帧可能含 token/敏感内容，只留长度与解析错误位置
+            self.logger.error(f"账户 {account_name} JSON解析失败 (len={len(raw_msg)}): {e}")
         except Exception as e:
-            self.logger.error(f"消息处理异常: {str(e)}")
+            self.logger.error(f"账户 {account_name} 消息处理异常: {str(e)}")
 
     async def _ws_handler(self, websocket, account_name: str = "default"):
         """Server 模式 WebSocket 连接处理器"""
@@ -1582,8 +1600,9 @@ class OneBotAdapter(BaseAdapter):
                 await self.emit_meta(
                     "disconnect", self._get_bot_id(account_name) if account else ""
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                # best-effort：disconnect 元事件发射失败不阻断连接清理
+                self.logger.debug(f"账户 {account_name} 断开时发射 disconnect 元事件失败: {e}")
             if account_name in self.connections:
                 del self.connections[account_name]
 
