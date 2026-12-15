@@ -8,9 +8,9 @@ OneBot11Adapter is an adapter built on the OneBot V11 protocol.
 
 ## Document Info
 
-- Module version: 4.6.8
+- Module version: 4.6.10
 - Maintainer: ErisPulse
-- Last updated: 2026-12-11
+- Last updated: 2026-12-15
 
 ## Overview
 

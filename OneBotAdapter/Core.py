@@ -37,7 +37,7 @@ try:
 except ImportError:  # pragma: no cover
     spawn_background = None
 
-__version__ = "4.6.9"
+__version__ = "4.6.10"
 
 # 软依赖的框架最低版本（运行时检测，仅提示不强制）
 MIN_FRAMEWORK_VERSION = (2, 7, 1)
@@ -213,9 +213,8 @@ class OneBotAdapter(BaseAdapter):
     WS_RECONNECT_COOLDOWN = 300.0
     # 连接存活 ≥ WS_STABLE_SECS 秒视为稳定，断开后退避计数清零
     WS_STABLE_SECS = 60.0
-    # WS 心跳 ping 间隔；接收空闲超过 WS_RECEIVE_TIMEOUT 秒判定半开并触发重连
+    # WS 心跳 ping 间隔：底层 aiohttp 发送 ping 并等待 pong，超时以 ERROR 帧关闭连接
     WS_HEARTBEAT_SECS = 30.0
-    WS_RECEIVE_TIMEOUT = 90.0
     # 重连前关闭旧连接的等待上限
     WS_CLOSE_TIMEOUT = 5.0
 
@@ -1500,7 +1499,8 @@ class OneBotAdapter(BaseAdapter):
         """
         监听 WebSocket 连接的消息流
 
-        接收空闲超过 WS_RECEIVE_TIMEOUT 秒判定半开连接并退出（由 connect 重连）；
+        连接存活由底层 aiohttp 心跳（WS_HEARTBEAT_SECS）探测：pong 超时后以 ERROR 帧
+        结束 receive，本方法退出并触发重连；业务帧空闲不作为半开判据。
         CLOSE/ERROR 帧或异常同样退出，退出时发出 disconnect 元事件。
 
         :param account_name: str 账户名
@@ -1514,14 +1514,7 @@ class OneBotAdapter(BaseAdapter):
 
         try:
             while True:
-                try:
-                    msg = await asyncio.wait_for(connection.receive(), timeout=self.WS_RECEIVE_TIMEOUT)
-                except asyncio.TimeoutError:
-                    self.logger.warning(
-                        f"账户 {account_name} (bot_id: {self._bot_id_display(account_name)}) "
-                        f"接收空闲超过 {self.WS_RECEIVE_TIMEOUT:.0f} 秒，判定半开连接，触发重连"
-                    )
-                    break
+                msg = await connection.receive()
                 if msg.type == WSMessage.TEXT:
                     # 文本帧可能含 token/敏感内容，只留长度不打印内容
                     self.logger.debug(
